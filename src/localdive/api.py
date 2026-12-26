@@ -727,11 +727,13 @@ def run_task(
     from localdive.agent.instant import carry_out
     from localdive.agent.result import failure
     from localdive.agent.scope import ActionBudget, ScopedWindows, scoped
+    from localdive.history import recorded_task
     from localdive.report import logged_run
 
     app = (app or "").strip()
     with (
         logged_run(runtime.bus, goal, runtime.config, scope=app),
+        recorded_task(runtime.bus, goal, mode, runtime.config) as task,
         _watch_takeover(runtime, mode),
         ledger.task(),
         _own_budget(),
@@ -788,10 +790,12 @@ def run_task(
                         max_seconds,
                         prior_attempts=attempted,
                         prior_proven=any(step.ok for _, step in trace),
+                        **_reminder(runtime, loop),
                     )
             else:
-                result = _loop(runtime, mode, windows).run(
-                    goal, mode, max_steps, context, max_seconds
+                loop = _loop(runtime, mode, windows)
+                result = loop.run(
+                    goal, mode, max_steps, context, max_seconds, **_reminder(runtime, loop)
                 )
             if commands and rememberable:
                 remember(commands)
@@ -799,7 +803,17 @@ def run_task(
             # The loops report how they end. This one could not start.
             result = failure(exc)
             runtime.bus.emit("done", **asdict(result))
+        task.result = asdict(result)
     return _answer(result)
+
+
+def _reminder(runtime: Runtime, loop: AgentLoop | DecisionLoop) -> dict[str, str]:
+    """The past tasks for the language model of loop. Empty when there is nothing to tell it."""
+    from localdive.history import recent_text, visible_to
+
+    past = recent_text(runtime.config)
+    past = visible_to(loop.brain, past) if past else ""
+    return {"past_tasks": past} if past else {}
 
 
 def _answer(result: AgentResult) -> dict[str, Any]:

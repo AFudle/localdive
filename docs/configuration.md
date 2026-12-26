@@ -102,6 +102,7 @@ stop = "escape escape"
 | `allow_risky` | Boolean, `false` | Allow actions that would otherwise need confirmation |
 | `yolo` | Boolean, unset | Additional risk override used by the CLI and policy |
 | `action_log` | String, platform data path | Overrides the JSONL action log location |
+| `task_history` | Boolean, `false` | Keep a line per finished task and send the last three to a language model on this machine. See [task history](safety.md#task-history) |
 | `ledger` | Boolean, `true` | Time every stage of a task and write the spans to the action log. See [latency ledger](latency.md) |
 | `decision_log` | String, unset | Appends every decision of the decision model to this JSONL file: option IDs with their probabilities before calibration, without the goal, typed text or option texts |
 

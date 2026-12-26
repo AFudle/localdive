@@ -337,6 +337,7 @@ class DecisionLoop:
         self.instructions = instructions
         self.executor = executor
         self._context = ""
+        self._past_tasks = ""
         self._history: list[str] = []
         self._eyes_available = True
         # The screen a yes was given for, until the action it allowed is sent.
@@ -354,6 +355,7 @@ class DecisionLoop:
         max_steps: int = 25,
         context: str = "",
         max_seconds: float = 0,
+        past_tasks: str = "",
     ) -> AgentResult:
         """max_seconds stops the task before a step that would start later. 0: no time limit."""
         if not goal.strip():
@@ -370,6 +372,8 @@ class DecisionLoop:
             raise ValueError("Mode must be 'do', 'show' or 'auto'")
         self.stop.reset()
         self._context = context
+        # For the language model only. With them, small decision models pick wrong controls.
+        self._past_tasks = past_tasks
         self._history = []
         self._eyes_available = True
         self._unchanged = 0
@@ -570,7 +574,7 @@ class DecisionLoop:
             self.instructions,
         )
         prompt = (
-            f"Goal: {with_context(goal, self._context)}\n"
+            f"Goal: {with_context(goal, self._context, self._past_tasks)}\n"
             f"App: {snapshot.app}\nWindow: {snapshot.window}\n"
             f"Visible choices, with the share of the decision model:\n{visible}"
         )
@@ -734,7 +738,10 @@ class DecisionLoop:
     def _answer(self, request: str, snapshot: Snapshot) -> AgentResult:
         if self.brain is None:
             return self._finish(False, "No language model is configured for replies", 1)
-        prompt = f"Answer this request briefly: {with_context(request, self._context)}"
+        prompt = (
+            "Answer this request briefly: "
+            f"{with_context(request, self._context, self._past_tasks)}"
+        )
         use_vision = bool(getattr(self.brain, "vision", False))
         if use_vision:
             shot = capture_for(self.screen, self._scoped_window() or self.windows.target())
@@ -1045,6 +1052,9 @@ class DecisionLoop:
         action, arguments = self._option_action(option, "")
         reported = dict(arguments)
         if "text" in reported:
+            if action != "say":
+                # Only the files that leave typed text out listen to this.
+                self.bus.emit("typed", text=str(reported["text"]))
             reported["text"] = "[text omitted]"
         self.bus.emit(
             "action",

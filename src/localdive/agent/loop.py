@@ -282,6 +282,7 @@ class AgentLoop:
         max_seconds: float = 0,
         prior_attempts: list[Command] | None = None,
         prior_proven: bool = False,
+        past_tasks: str = "",
     ) -> AgentResult:
         """max_seconds stops the task before a step that would start later. 0: no time limit."""
         normalized = normalize_mode(mode)
@@ -339,7 +340,7 @@ class AgentLoop:
                     recent = "\n".join(self._history[-6:]) or "No actions yet."
                     grounding = "\n".join(self._grounding_notes[-6:]) or "No grounding yet."
                     prompt = (
-                        f"Goal: {with_context(goal, context)}\n"
+                        f"Goal: {with_context(goal, context, past_tasks)}\n"
                         f"Active window: {active or 'Unavailable'}\n"
                         f"Recent actions:\n{recent}\nGrounder notes:\n{grounding}"
                     )
@@ -821,6 +822,9 @@ class AgentLoop:
     ) -> None:
         reported = dict(arguments)
         if "text" in reported:
+            if action != "say":
+                # Only the files that leave typed text out listen to this.
+                self.bus.emit("typed", text=str(reported["text"]))
             reported["text"] = "[text omitted]"
         self.bus.emit(
             "action",

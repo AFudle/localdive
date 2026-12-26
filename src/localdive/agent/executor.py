@@ -340,6 +340,9 @@ class Executor:
         action, arguments = self._doing
         reported = dict(arguments)
         if "text" in reported:
+            if action != "say":
+                # Only the files that leave typed text out listen to this.
+                self.bus.emit("typed", text=str(reported["text"]))
             reported["text"] = "[text omitted]"
         record = {
             "status": status, "action": action, "arguments": reported, "step": self.step,

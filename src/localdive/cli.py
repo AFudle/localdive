@@ -51,6 +51,10 @@ _LAZY_IMPORTS: dict[str, tuple[str, str | None]] = {
     "prove": ("localdive.doctor", "prove"),
     "prove_models": ("localdive.doctor", "prove_models"),
     "adapter_memory_gb": ("localdive.gpu", "adapter_memory_gb"),
+    "clear": ("localdive.history", "clear"),
+    "describe": ("localdive.history", "describe"),
+    "history_path": ("localdive.history", "history_path"),
+    "read_tasks": ("localdive.history", "read_tasks"),
     "NoRuntime": ("localdive.install", "NoRuntime"),
     "keep_settings": ("localdive.install", "keep_settings"),
     "models_of": ("localdive.install", "models_of"),
@@ -116,6 +120,10 @@ autostart_app = typer.Typer(help="Start localdive automatically after login.")
 app.add_typer(models_app, name="models")
 app.add_typer(config_app, name="config")
 app.add_typer(autostart_app, name="autostart")
+history_app = typer.Typer(
+    help="See and clear the past tasks that localdive keeps.", invoke_without_command=True
+)
+app.add_typer(history_app, name="history")
 benchmark_app = typer.Typer(help="Measure localdive latency.")
 app.add_typer(benchmark_app, name="benchmark")
 bench_app = typer.Typer(help="Checksummed benchmark records and tools.")
@@ -883,6 +891,29 @@ def point(
     finally:
         if temporary is not None:
             _detach_temporary_overlay(runtime, temporary, linger=finished)
+
+
+@history_app.callback()
+def history_list(context: typer.Context) -> None:
+    """Print the past tasks, oldest first."""
+    if context.invoked_subcommand:
+        return
+    tasks = _attr("read_tasks")(50)
+    if not tasks:
+        typer.echo("No past tasks are kept.")
+        if not _load_cli_config().get("task_history"):
+            typer.echo("Set task_history = true in the configuration to keep them.")
+        return
+    for task in tasks:
+        typer.echo(_attr("describe")(task))
+    typer.echo(f"Kept in {_attr('history_path')()}")
+
+
+@history_app.command("clear")
+def history_clear() -> None:
+    """Delete the past tasks. The action log stays as it is."""
+    cleared = _attr("clear")()
+    typer.echo("Deleted the task history." if cleared else "There is no task history.")
 
 
 @app.command()

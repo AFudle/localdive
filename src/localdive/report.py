@@ -346,6 +346,43 @@ def last_run(config: dict[str, Any]) -> str | None:
     return redact_text(content, configured_secrets(config))
 
 
+class TextFilter:
+    """Leave out of a written line what must not be kept: quoted and typed text, and API keys."""
+
+    def __init__(self, goal: str, config: dict[str, Any]) -> None:
+        self._secrets: list[str] = configured_secrets(config)
+        self._typed: list[str] = []
+        self.hide(*(match.group(1) for match in _QUOTED.finditer(goal)))
+
+    def hide(self, *texts: str) -> None:
+        self._typed.extend(text for text in texts if text.strip())
+        self._typed.sort(key=len, reverse=True)
+
+    def clean(self, line: str) -> str:
+        if self._secrets:
+            line = redact_text(line, self._secrets)
+        for text in self._typed:
+            line = re.sub(rf"(?<!\w){re.escape(text)}(?!\w)", "[text omitted]", line)
+        return line
+
+    def attach(self, bus: EventBus) -> Callable[[], None]:
+        """Learn what gets typed while the task runs. Returns how to end that."""
+
+        def typed(**data: Any) -> None:
+            text = (data.get("arguments") or {}).get("text")
+            if text and text != "[text omitted]" and data.get("action") != "say":
+                self.hide(str(text))
+
+        # Actions are reported without their text, so the text comes in an event of its own.
+        endings = [bus.on("typed", lambda text: self.hide(text)), bus.on("action", typed)]
+
+        def end() -> None:
+            for unsubscribe in endings:
+                unsubscribe()
+
+        return end
+
+
 class RunLog:
     """Keep the last run in a file for bug reports. Text that was typed is left out."""
 
@@ -353,9 +390,7 @@ class RunLog:
         self.path = path
         self._started = time.monotonic()
         self._goal = goal
-        self._secrets: list[str] = configured_secrets(config)
-        self._typed: list[str] = []
-        self._hide(*(match.group(1) for match in _QUOTED.finditer(goal)))
+        self._text = TextFilter(goal, config)
         path.parent.mkdir(parents=True, exist_ok=True)
         path.write_text("", encoding="utf-8")
         python = platform.python_version()
@@ -373,36 +408,20 @@ class RunLog:
         # Text to type is only known while the task runs. Keep the goal out until then.
         self.write(_PENDING_REQUEST)
 
-    def _hide(self, *texts: str) -> None:
-        self._typed.extend(text for text in texts if text.strip())
-        self._typed.sort(key=len, reverse=True)
-
-    def _clean(self, line: str) -> str:
-        if self._secrets:
-            line = redact_text(line, self._secrets)
-        for text in self._typed:
-            line = re.sub(rf"(?<!\w){re.escape(text)}(?!\w)", "[text omitted]", line)
-        return line
-
     def write(self, line: str) -> None:
-        line = self._clean(line)
+        line = self._text.clean(line)
         with self.path.open("a", encoding="utf-8") as handle:
             handle.write(f"{time.monotonic() - self._started:7.1f}  {line}\n")
 
     def attach(self, bus: EventBus) -> Callable[[], None]:
-        def typed(**data: Any) -> None:
-            text = (data.get("arguments") or {}).get("text")
-            if text and data.get("action") != "say":
-                self._hide(str(text))
-
-        endings = [bus.on("action", typed), print_events(bus, self.write, verbose=True)]
+        endings = [self._text.attach(bus), print_events(bus, self.write, verbose=True)]
 
         def end() -> None:
             for unsubscribe in endings:
                 unsubscribe()
             try:
                 content = self.path.read_text(encoding="utf-8")
-                request = f"Request: {self._clean(self._goal)}"
+                request = f"Request: {self._text.clean(self._goal)}"
                 self.path.write_text(
                     content.replace(_PENDING_REQUEST, request, 1), encoding="utf-8"
                 )
