@@ -106,7 +106,8 @@ def error_text(response: httpx.Response) -> str:
 
 
 def _names_key(lowered: str) -> bool:
-    return "api key not valid" in lowered or "invalid authorization header" in lowered
+    # Google words it differently on its two addresses; both end like this.
+    return "valid api key" in lowered or "invalid authorization header" in lowered
 
 
 def model_error(detail: str, model: str, role: str, status: str) -> ProviderError:
@@ -457,6 +458,13 @@ class OpenAICompatBrain:
                 "error",
                 "The API key may be valid, but the server does not allow it; check the server's "
                 "access list or the key's permissions.",
+            )
+        if status == 402:
+            return ProviderError(
+                f"The account at {self.base_url} has no credit left: "
+                f"{detail.partition(chr(10))[0]}",
+                "error",
+                "Add credit at the provider, or use another key or model.",
             )
         if status == 429:
             return ProviderError(

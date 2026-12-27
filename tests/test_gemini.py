@@ -176,7 +176,9 @@ def test_a_gemini_chat_model_without_logprobs_can_still_decide() -> None:
     ("status", "message", "said", "fix"),
     [
         (400, "API key not valid. Please pass a valid API key.", "rejected the API key", "Check"),
+        (400, "Please pass a valid API key", "rejected the API key", "Check"),
         (400, "Missing or invalid Authorization header.", "rejected the API key", "Check"),
+        (402, "Your prepayment credits are depleted.", "no credit left", "Add credit"),
         (429, "You exceeded your current quota.\nMore text", "reached a limit", "Wait a minute"),
     ],
 )
