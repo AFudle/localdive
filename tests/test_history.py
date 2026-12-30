@@ -1,4 +1,6 @@
 import json
+import subprocess
+import sys
 from pathlib import Path
 from typing import Any
 
@@ -9,6 +11,7 @@ from typer.testing import CliRunner
 from localdive import api, history, report
 from localdive.agent.prompts import with_context
 from localdive.cli import app
+from localdive.events import EventBus
 from localdive.interfaces import BrainReply
 from localdive.providers import OllamaBrain, OpenAICompatBrain
 from test_api import ActionThenComplete, FixedDecider, desktop_runtime, task_runtime
@@ -319,3 +322,95 @@ def test_the_history_command_prints_and_deletes(tmp_path: Path) -> None:
     assert not history.history_path().exists()
     assert log.exists()
     assert "no task history" in runner.invoke(app, ["history", "clear"]).output
+
+
+def _cut_off_task(
+    goal: str, *, mode: str = "do", app_name: str = "", config: dict[str, Any] | None = None
+) -> None:
+    """Start recorded_task in a child process and kill it abruptly with os._exit."""
+    path = str(history.history_path())
+    script = (
+        "import json, os; from pathlib import Path; "
+        "from localdive import history; from localdive.events import EventBus; "
+        f"history.history_path = lambda: Path({path!r}); "
+        f"cfg = {({**ON, **(config or {})})!r}; "
+        f"cm = history.recorded_task(EventBus(), {goal!r}, {mode!r}, cfg, {app_name!r}); "
+        "cm.__enter__(); os._exit(1)"
+    )
+    proc = subprocess.run([sys.executable, "-c", script], check=False)
+    assert proc.returncode == 1
+
+
+def test_a_cut_off_task_is_kept_with_quoted_text_and_keys_left_out() -> None:
+    _cut_off_task(
+        'Send "swordfish" with sk-secret-123',
+        app_name="Mail",
+        config={"brain": {"api_key": "sk-secret-123"}},
+    )
+
+    pending = history.pending_path()
+    assert pending.exists()
+    raw = pending.read_text(encoding="utf-8")
+    assert "swordfish" not in raw
+    assert "sk-secret-123" not in raw
+
+    (task,) = kept()
+    assert not pending.exists()
+    assert (task["mode"], task["app"], task["ok"], task["code"]) == (
+        "do",
+        "Mail",
+        False,
+        "interrupted",
+    )
+    assert "[text omitted]" in task["goal"]
+    assert "***" in task["goal"]
+    assert "steps" not in task
+    assert "not done (interrupted)" in history.describe(task)
+
+
+def test_a_running_task_is_not_treated_as_cut_off() -> None:
+    with history.recorded_task(EventBus(), "open the budget sheet", "do", ON) as task:
+        assert history.pending_path().exists()
+        assert kept() == []
+        assert history.pending_path().exists()
+        task.result = {"ok": True, "code": "done", "steps": 2, "summary": "Opened it."}
+
+    assert not history.pending_path().exists()
+    (done,) = kept()
+    assert (done["goal"], done["ok"], done["code"]) == ("open the budget sheet", True, "done")
+
+
+def test_a_cut_off_task_is_kept_when_another_task_starts(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _cut_off_task("open the budget sheet", app_name="Excel")
+    desktop_runtime(tmp_path, monkeypatch, **ON)
+
+    assert api.run_task("Click OK")["ok"]
+
+    first, second = kept()
+    assert (first["goal"], first["app"], first["code"]) == (
+        "open the budget sheet",
+        "Excel",
+        "interrupted",
+    )
+    assert (second["goal"], second["ok"]) == ("Click OK", True)
+
+
+def test_a_damaged_pending_file_is_dropped() -> None:
+    pending = history.pending_path()
+    pending.parent.mkdir(parents=True, exist_ok=True)
+    pending.write_text("not json", encoding="utf-8")
+
+    assert kept() == []
+    assert not pending.exists()
+
+
+def test_clear_also_deletes_a_leftover_pending_file() -> None:
+    _cut_off_task("open the budget sheet")
+    assert history.pending_path().exists()
+    assert not history.history_path().exists()
+
+    assert history.clear() is True
+    assert not history.pending_path().exists()
+    assert history.clear() is False

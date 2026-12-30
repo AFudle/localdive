@@ -5,30 +5,45 @@ language model that runs here.
 """
 
 import json
+import os
+import sys
 import unicodedata
 from collections.abc import Iterator
-from contextlib import contextmanager
+from contextlib import contextmanager, suppress
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any
+from typing import IO, Any
 
 from platformdirs import user_data_dir
 
 from localdive.events import EventBus
 from localdive.report import TextFilter
 
+if sys.platform == "win32":
+    import msvcrt
+else:
+    import fcntl
+
 RECENT = 3
 _CLIP = 160
 """Characters of a past goal or summary. Small models lose the new request in a long record."""
 _TAIL = 64 * 1024
-UNFINISHED = frozenset({"limit", "model_error", "not_found", "unverified", "needs_user", "error"})
+UNFINISHED = frozenset(
+    {"limit", "model_error", "not_found", "unverified", "needs_user", "error", "interrupted"}
+)
 """Endings to continue from. declined and stopped are not among them: the user ended those."""
+_INTERRUPTED_SUMMARY = "localdive was cut off before the task ended"
 _LEFT_OUT = ("[text omitted]", "***")
 """What TextFilter puts in place of typed text and API keys."""
 
 
 def history_path() -> Path:
     return Path(user_data_dir("localdive")) / "history.jsonl"
+
+
+def pending_path(path: Path | None = None) -> Path:
+    target = path or history_path()
+    return target.with_name(f"{target.stem}-running.json")
 
 
 def visible_to(model: object, past: str) -> str:
@@ -46,6 +61,99 @@ class Task:
         self.result: dict[str, Any] | None = None
 
 
+def _try_lock(handle: IO[bytes]) -> bool:
+    try:
+        if sys.platform == "win32":
+            handle.seek(0)
+            msvcrt.locking(handle.fileno(), msvcrt.LK_NBLCK, 1)
+        else:
+            fcntl.flock(handle.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except OSError:
+        return False
+    return True
+
+
+def _unlock(handle: IO[bytes]) -> None:
+    with suppress(OSError):
+        if sys.platform == "win32":
+            handle.seek(0)
+            msvcrt.locking(handle.fileno(), msvcrt.LK_UNLCK, 1)
+        else:
+            fcntl.flock(handle.fileno(), fcntl.LOCK_UN)
+
+
+def _start_pending(path: Path, record: dict[str, Any]) -> IO[bytes] | None:
+    try:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        handle = path.open("a+b")
+    except OSError:
+        return None
+    if not _try_lock(handle):
+        handle.close()
+        return None
+    try:
+        handle.seek(0)
+        handle.truncate(0)
+        handle.write(json.dumps(record, ensure_ascii=False).encode("utf-8"))
+        handle.flush()
+        with suppress(OSError):
+            os.fsync(handle.fileno())
+    except OSError:
+        _finish_pending(handle, path)
+        return None
+    return handle
+
+
+def _finish_pending(handle: IO[bytes], path: Path) -> None:
+    with suppress(OSError):
+        handle.seek(0)
+        handle.truncate(0)
+        handle.flush()
+    _unlock(handle)
+    handle.close()
+    with suppress(OSError):
+        path.unlink()
+
+
+def _recover_pending(target: Path) -> None:
+    """Move a leftover running-task file into target when its owner is gone."""
+    path = pending_path(target)
+    try:
+        handle = path.open("r+b")
+    except OSError:
+        return
+    if not _try_lock(handle):
+        handle.close()
+        return
+    try:
+        handle.seek(0)
+        raw = handle.read()
+    except OSError:
+        _unlock(handle)
+        handle.close()
+        return
+    try:
+        record = json.loads(raw)
+    except ValueError:
+        record = None
+    if isinstance(record, dict) and isinstance(record.get("goal"), str) and record["goal"]:
+        _append(
+            target,
+            {
+                "time": str(
+                    record.get("time") or datetime.now(timezone.utc).isoformat(timespec="seconds")
+                ),
+                "mode": str(record.get("mode") or "do"),
+                "goal": record["goal"],
+                "app": str(record.get("app") or ""),
+                "ok": False,
+                "code": "interrupted",
+                "summary": _INTERRUPTED_SUMMARY,
+            },
+        )
+    _finish_pending(handle, path)
+
+
 @contextmanager
 def recorded_task(
     bus: EventBus, goal: str, mode: str, config: dict[str, Any], app: str = ""
@@ -53,21 +161,34 @@ def recorded_task(
     """Write the task as one line when the block ends.
 
     It waits until then because typed text is known only by then, and it must not be written.
+    While it runs, a locked pending file keeps the cleaned request so a cut-off task is not lost.
     app is the app the task was kept in, empty when it had no such limit.
     """
     task = Task()
     if not config.get("task_history") or config.get("dry_run"):
         yield task
         return
+    target = history_path()
+    _recover_pending(target)
     text = TextFilter(goal, config)
     end = text.attach(bus)
+    pending = pending_path(target)
+    held = _start_pending(
+        pending,
+        {
+            "time": datetime.now(timezone.utc).isoformat(timespec="seconds"),
+            "mode": mode,
+            "goal": text.clean(goal),
+            "app": text.clean(app),
+        },
+    )
     try:
         yield task
     finally:
         end()
         if task.result is not None:
             _append(
-                history_path(),
+                target,
                 {
                     "time": datetime.now(timezone.utc).isoformat(timespec="seconds"),
                     "mode": mode,
@@ -79,6 +200,8 @@ def recorded_task(
                     "summary": text.clean(str(task.result.get("summary") or "")),
                 },
             )
+        if held is not None:
+            _finish_pending(held, pending)
 
 
 def _append(path: Path, record: dict[str, Any]) -> None:
@@ -92,8 +215,10 @@ def _append(path: Path, record: dict[str, Any]) -> None:
 
 def read_tasks(limit: int, path: Path | None = None) -> list[dict[str, Any]]:
     """The last tasks, oldest first. A missing file or a damaged line is skipped."""
+    target = path or history_path()
+    _recover_pending(target)
     try:
-        with (path or history_path()).open("rb") as handle:
+        with target.open("rb") as handle:
             start = max(0, handle.seek(0, 2) - _TAIL)
             handle.seek(start)
             lines = handle.read().split(b"\n")
@@ -184,10 +309,21 @@ def recent_text(config: dict[str, Any]) -> str:
 
 def clear() -> bool:
     """Delete the history. Returns whether there was one."""
+    removed = False
     try:
         history_path().unlink()
+        removed = True
     except FileNotFoundError:
-        return False
+        pass
+    pending = pending_path()
+    try:
+        handle = pending.open("r+b")
+    except OSError:
+        return removed
+    if not _try_lock(handle):
+        handle.close()
+        return removed
+    _finish_pending(handle, pending)
     return True
 
 
