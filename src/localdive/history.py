@@ -198,8 +198,7 @@ def _recover_pending(target: Path) -> None:
             and record["goal"]
             and isinstance(record.get("id"), str)
             and not _has_line(target, record["id"])
-        ):
-            _append(
+            and not _append(
                 target,
                 {
                     "id": record["id"],
@@ -215,6 +214,12 @@ def _recover_pending(target: Path) -> None:
                     "summary": _INTERRUPTED_SUMMARY,
                 },
             )
+        ):
+            # The line was not written, for example while the home is read-only. The file is the
+            # only copy of the task, so it stays for the next read to try again.
+            _unlock(handle)
+            handle.close()
+            continue
         _finish_pending(handle, path)
 
 
@@ -272,13 +277,15 @@ def recorded_task(
             _finish_pending(held, pending)
 
 
-def _append(path: Path, record: dict[str, Any]) -> None:
+def _append(path: Path, record: dict[str, Any]) -> bool:
+    """Whether the line was written. A read-only home must not stop the task."""
     try:
         path.parent.mkdir(parents=True, exist_ok=True)
         with path.open("a", encoding="utf-8") as handle:
             handle.write(json.dumps(record, ensure_ascii=False) + "\n")
     except OSError:
-        pass  # A read-only home must not stop the task.
+        return False
+    return True
 
 
 def read_tasks(limit: int, path: Path | None = None) -> list[dict[str, Any]]:

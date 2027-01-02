@@ -1,4 +1,5 @@
 import json
+import stat
 import subprocess
 import sys
 from pathlib import Path
@@ -432,6 +433,32 @@ def test_a_task_cut_off_while_another_one_runs_is_kept() -> None:
         ("add a row for May", "interrupted"),
         ("open the budget sheet", "done"),
     ]
+    assert _pending() == []
+
+
+def test_a_cut_off_task_waits_while_the_history_cannot_be_written() -> None:
+    keep("open the budget sheet")
+    path = history.history_path()
+    _cut_off_task("add a row for May")
+    path.chmod(stat.S_IREAD)
+    try:
+        try:
+            path.open("a").close()
+        except OSError:
+            pass
+        else:
+            pytest.skip("this user can write to a read-only file")
+
+        assert [line["goal"] for line in kept()] == ["open the budget sheet"]
+        assert len(_pending()) == 1
+    finally:
+        path.chmod(stat.S_IREAD | stat.S_IWRITE)
+
+    assert [(line["goal"], line.get("code")) for line in kept()] == [
+        ("open the budget sheet", None),
+        ("add a row for May", "interrupted"),
+    ]
+    assert len(kept()) == 2
     assert _pending() == []
 
 
