@@ -8,6 +8,7 @@ import json
 import os
 import sys
 import unicodedata
+import uuid
 from collections.abc import Iterator
 from contextlib import contextmanager, suppress
 from datetime import datetime, timezone
@@ -41,9 +42,14 @@ def history_path() -> Path:
     return Path(user_data_dir("localdive")) / "history.jsonl"
 
 
-def pending_path(path: Path | None = None) -> Path:
+def pending_paths(path: Path | None = None) -> list[Path]:
+    """The files of tasks that have not ended, one per task, beside the history file."""
     target = path or history_path()
-    return target.with_name(f"{target.stem}-running.json")
+    return sorted(target.parent.glob(f"{target.stem}-running-*.json"))
+
+
+def _pending_path(target: Path, task_id: str) -> Path:
+    return target.with_name(f"{target.stem}-running-{task_id}.json")
 
 
 def visible_to(model: object, past: str) -> str:
@@ -61,16 +67,30 @@ class Task:
         self.result: dict[str, Any] | None = None
 
 
-def _try_lock(handle: IO[bytes]) -> bool:
+def _try_lock(handle: IO[bytes], *, wait: bool = False) -> bool:
+    """Lock the file. With wait it waits for a recovery that holds it for a moment."""
     try:
         if sys.platform == "win32":
             handle.seek(0)
-            msvcrt.locking(handle.fileno(), msvcrt.LK_NBLCK, 1)
+            msvcrt.locking(handle.fileno(), msvcrt.LK_LOCK if wait else msvcrt.LK_NBLCK, 1)
         else:
-            fcntl.flock(handle.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+            fcntl.flock(handle.fileno(), fcntl.LOCK_EX | (0 if wait else fcntl.LOCK_NB))
     except OSError:
         return False
     return True
+
+
+def _still_there(handle: IO[bytes], path: Path) -> bool:
+    """Whether path is still the file that handle has open.
+
+    Whoever removes a pending file does so while it holds the lock, so a process that gets the
+    lock afterwards sees here that it has a file nobody can find any more.
+    """
+    try:
+        held, named = os.fstat(handle.fileno()), os.stat(path)
+    except OSError:
+        return False
+    return (held.st_dev, held.st_ino) == (named.st_dev, named.st_ino)
 
 
 def _unlock(handle: IO[bytes]) -> None:
@@ -83,13 +103,18 @@ def _unlock(handle: IO[bytes]) -> None:
 
 
 def _start_pending(path: Path, record: dict[str, Any]) -> IO[bytes] | None:
-    try:
-        path.parent.mkdir(parents=True, exist_ok=True)
-        handle = path.open("a+b")
-    except OSError:
-        return None
-    if not _try_lock(handle):
+    for _ in range(3):
+        try:
+            path.parent.mkdir(parents=True, exist_ok=True)
+            handle = path.open("a+b")
+        except OSError:
+            return None
+        if _try_lock(handle, wait=True) and _still_there(handle, path):
+            break
+        # A recovery found the new file still empty and removed it. Make it again.
+        _unlock(handle)
         handle.close()
+    else:
         return None
     try:
         handle.seek(0)
@@ -105,53 +130,92 @@ def _start_pending(path: Path, record: dict[str, Any]) -> IO[bytes] | None:
 
 
 def _finish_pending(handle: IO[bytes], path: Path) -> None:
+    """Empty the file and remove it. Call it with the lock held."""
     with suppress(OSError):
         handle.seek(0)
         handle.truncate(0)
         handle.flush()
+    try:
+        path.unlink()  # Before the unlock, see _still_there. Windows refuses it while it is open.
+        removed = True
+    except FileNotFoundError:
+        removed = True
+    except OSError:
+        removed = False
     _unlock(handle)
     handle.close()
-    with suppress(OSError):
-        path.unlink()
+    if not removed:
+        with suppress(OSError):
+            path.unlink()  # Still open elsewhere: the next recovery finds it empty and removes it.
 
 
-def _recover_pending(target: Path) -> None:
-    """Move a leftover running-task file into target when its owner is gone."""
-    path = pending_path(target)
+def _held_pending(path: Path) -> IO[bytes] | None:
+    """The pending file, locked, when its task is gone. None while the task still runs."""
     try:
         handle = path.open("r+b")
     except OSError:
-        return
-    if not _try_lock(handle):
-        handle.close()
-        return
+        return None
+    if _try_lock(handle) and _still_there(handle, path):
+        return handle
+    _unlock(handle)
+    handle.close()
+    return None
+
+
+def _has_line(target: Path, task_id: str) -> bool:
+    """Whether target already has a line of the task, written before its owner was cut off."""
+    needle = task_id.encode()
     try:
-        handle.seek(0)
-        raw = handle.read()
+        with target.open("rb") as handle:
+            for line in handle:
+                if needle not in line:
+                    continue
+                try:
+                    record = json.loads(line)
+                except ValueError:
+                    continue
+                if isinstance(record, dict) and record.get("id") == task_id:
+                    return True
     except OSError:
-        _unlock(handle)
-        handle.close()
-        return
-    try:
-        record = json.loads(raw)
-    except ValueError:
-        record = None
-    if isinstance(record, dict) and isinstance(record.get("goal"), str) and record["goal"]:
-        _append(
-            target,
-            {
-                "time": str(
-                    record.get("time") or datetime.now(timezone.utc).isoformat(timespec="seconds")
-                ),
-                "mode": str(record.get("mode") or "do"),
-                "goal": record["goal"],
-                "app": str(record.get("app") or ""),
-                "ok": False,
-                "code": "interrupted",
-                "summary": _INTERRUPTED_SUMMARY,
-            },
-        )
-    _finish_pending(handle, path)
+        pass
+    return False
+
+
+def _recover_pending(target: Path) -> None:
+    """Move the leftover running-task files into target whose owners are gone."""
+    for path in pending_paths(target):
+        handle = _held_pending(path)
+        if handle is None:
+            continue
+        try:
+            handle.seek(0)
+            record = json.loads(handle.read())
+        except (OSError, ValueError):
+            record = None  # Empty too: a task that ended, or one that is about to write it.
+        if (
+            isinstance(record, dict)
+            and isinstance(record.get("goal"), str)
+            and record["goal"]
+            and isinstance(record.get("id"), str)
+            and not _has_line(target, record["id"])
+        ):
+            _append(
+                target,
+                {
+                    "id": record["id"],
+                    "time": str(
+                        record.get("time")
+                        or datetime.now(timezone.utc).isoformat(timespec="seconds")
+                    ),
+                    "mode": str(record.get("mode") or "do"),
+                    "goal": record["goal"],
+                    "app": str(record.get("app") or ""),
+                    "ok": False,
+                    "code": "interrupted",
+                    "summary": _INTERRUPTED_SUMMARY,
+                },
+            )
+        _finish_pending(handle, path)
 
 
 @contextmanager
@@ -161,7 +225,8 @@ def recorded_task(
     """Write the task as one line when the block ends.
 
     It waits until then because typed text is known only by then, and it must not be written.
-    While it runs, a locked pending file keeps the cleaned request so a cut-off task is not lost.
+    While it runs, a locked file of its own keeps the cleaned request so a cut-off task is not
+    lost. The file and the line share the id of the task, so recovery skips a task that ended.
     app is the app the task was kept in, empty when it had no such limit.
     """
     task = Task()
@@ -172,10 +237,12 @@ def recorded_task(
     _recover_pending(target)
     text = TextFilter(goal, config)
     end = text.attach(bus)
-    pending = pending_path(target)
+    task_id = uuid.uuid4().hex
+    pending = _pending_path(target, task_id)
     held = _start_pending(
         pending,
         {
+            "id": task_id,
             "time": datetime.now(timezone.utc).isoformat(timespec="seconds"),
             "mode": mode,
             "goal": text.clean(goal),
@@ -190,6 +257,7 @@ def recorded_task(
             _append(
                 target,
                 {
+                    "id": task_id,
                     "time": datetime.now(timezone.utc).isoformat(timespec="seconds"),
                     "mode": mode,
                     "goal": text.clean(goal),
@@ -315,16 +383,12 @@ def clear() -> bool:
         removed = True
     except FileNotFoundError:
         pass
-    pending = pending_path()
-    try:
-        handle = pending.open("r+b")
-    except OSError:
-        return removed
-    if not _try_lock(handle):
-        handle.close()
-        return removed
-    _finish_pending(handle, pending)
-    return True
+    for path in pending_paths():
+        handle = _held_pending(path)
+        if handle is not None:
+            _finish_pending(handle, path)
+            removed = True
+    return removed
 
 
 def _clip(value: object) -> str:

@@ -324,18 +324,38 @@ def test_the_history_command_prints_and_deletes(tmp_path: Path) -> None:
     assert "no task history" in runner.invoke(app, ["history", "clear"]).output
 
 
+def _pending() -> list[Path]:
+    """The running-task files beside the history file."""
+    path = history.history_path()
+    return sorted(path.parent.glob(f"{path.stem}-running*.json"))
+
+
 def _cut_off_task(
-    goal: str, *, mode: str = "do", app_name: str = "", config: dict[str, Any] | None = None
+    goal: str,
+    *,
+    mode: str = "do",
+    app_name: str = "",
+    config: dict[str, Any] | None = None,
+    setup: str = "pass",
+    result: dict[str, Any] | None = None,
 ) -> None:
-    """Start recorded_task in a child process and kill it abruptly with os._exit."""
+    """Start recorded_task in a child process and end that process abruptly with os._exit.
+
+    setup runs in the child before the task. With result the task also ends with it, so setup has
+    to cut the child off on the way.
+    """
     path = str(history.history_path())
     script = (
         "import json, os; from pathlib import Path; "
         "from localdive import history; from localdive.events import EventBus; "
         f"history.history_path = lambda: Path({path!r}); "
+        f"{setup}; "
         f"cfg = {({**ON, **(config or {})})!r}; "
         f"cm = history.recorded_task(EventBus(), {goal!r}, {mode!r}, cfg, {app_name!r}); "
-        "cm.__enter__(); os._exit(1)"
+        "task = cm.__enter__(); "
+        f"task.result = {result!r}; "
+        "task.result is None or cm.__exit__(None, None, None); "
+        "os._exit(1)"
     )
     proc = subprocess.run([sys.executable, "-c", script], check=False)
     assert proc.returncode == 1
@@ -348,20 +368,20 @@ def test_a_cut_off_task_is_kept_with_quoted_text_and_keys_left_out() -> None:
         config={"brain": {"api_key": "sk-secret-123"}},
     )
 
-    pending = history.pending_path()
-    assert pending.exists()
+    (pending,) = history.pending_paths()
     raw = pending.read_text(encoding="utf-8")
     assert "swordfish" not in raw
     assert "sk-secret-123" not in raw
 
     (task,) = kept()
-    assert not pending.exists()
+    assert history.pending_paths() == []
     assert (task["mode"], task["app"], task["ok"], task["code"]) == (
         "do",
         "Mail",
         False,
         "interrupted",
     )
+    assert task["id"] == json.loads(raw)["id"]
     assert "[text omitted]" in task["goal"]
     assert "***" in task["goal"]
     assert "steps" not in task
@@ -370,14 +390,68 @@ def test_a_cut_off_task_is_kept_with_quoted_text_and_keys_left_out() -> None:
 
 def test_a_running_task_is_not_treated_as_cut_off() -> None:
     with history.recorded_task(EventBus(), "open the budget sheet", "do", ON) as task:
-        assert history.pending_path().exists()
+        assert len(history.pending_paths()) == 1
         assert kept() == []
-        assert history.pending_path().exists()
+        assert len(history.pending_paths()) == 1
         task.result = {"ok": True, "code": "done", "steps": 2, "summary": "Opened it."}
 
-    assert not history.pending_path().exists()
+    assert history.pending_paths() == []
     (done,) = kept()
     assert (done["goal"], done["ok"], done["code"]) == ("open the budget sheet", True, "done")
+
+
+def test_a_task_cut_off_after_its_line_is_not_kept_twice() -> None:
+    # The line is written and the process ends before it removes the pending file.
+    _cut_off_task(
+        "open the budget sheet",
+        setup="history._finish_pending = lambda *_: os._exit(1)",
+        result={"ok": True, "code": "done", "steps": 2, "summary": "Opened it."},
+    )
+    assert len(_pending()) == 1
+
+    (done,) = kept()
+
+    assert (done["goal"], done["ok"], done["code"]) == ("open the budget sheet", True, "done")
+    assert _pending() == []
+    assert history.last_unfinished() is None
+
+
+def test_a_task_cut_off_while_another_one_runs_is_kept() -> None:
+    with history.recorded_task(EventBus(), "open the budget sheet", "do", ON) as task:
+        _cut_off_task("add a row for May", app_name="Excel")
+
+        (cut,) = kept()
+        assert (cut["goal"], cut["app"], cut["code"]) == (
+            "add a row for May",
+            "Excel",
+            "interrupted",
+        )
+        task.result = {"ok": True, "code": "done", "steps": 2, "summary": "Opened it."}
+
+    assert [(line["goal"], line["code"]) for line in kept()] == [
+        ("add a row for May", "interrupted"),
+        ("open the budget sheet", "done"),
+    ]
+    assert _pending() == []
+
+
+def test_a_recovery_that_removes_a_new_empty_file_does_not_lose_the_task() -> None:
+    # Another process recovers between the moment the file is made and the moment its task locks
+    # it. It finds the file empty and removes it, so the task must not go on with a lost file.
+    setup = """
+lock = history._try_lock
+def first(handle, **how):
+    history._try_lock = lock
+    history._recover_pending(history.history_path())
+    return lock(handle, **how)
+history._try_lock = first
+"""
+    _cut_off_task("open the budget sheet", setup=f"exec({setup!r})")
+
+    (cut,) = kept()
+
+    assert (cut["goal"], cut["code"]) == ("open the budget sheet", "interrupted")
+    assert _pending() == []
 
 
 def test_a_cut_off_task_is_kept_when_another_task_starts(
@@ -395,10 +469,11 @@ def test_a_cut_off_task_is_kept_when_another_task_starts(
         "interrupted",
     )
     assert (second["goal"], second["ok"]) == ("Click OK", True)
+    assert first["id"] != second["id"]
 
 
 def test_a_damaged_pending_file_is_dropped() -> None:
-    pending = history.pending_path()
+    pending = history.history_path().with_name("history-running-damaged.json")
     pending.parent.mkdir(parents=True, exist_ok=True)
     pending.write_text("not json", encoding="utf-8")
 
@@ -408,9 +483,9 @@ def test_a_damaged_pending_file_is_dropped() -> None:
 
 def test_clear_also_deletes_a_leftover_pending_file() -> None:
     _cut_off_task("open the budget sheet")
-    assert history.pending_path().exists()
+    assert len(history.pending_paths()) == 1
     assert not history.history_path().exists()
 
     assert history.clear() is True
-    assert not history.pending_path().exists()
+    assert history.pending_paths() == []
     assert history.clear() is False
